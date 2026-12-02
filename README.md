@@ -9,7 +9,7 @@ Parameter utama:
 - pH air;
 - TDS/nutrisi;
 - suhu air DS18B20;
-- suhu dan kelembapan udara DHT22 jika digunakan.
+
 
 ## Memulai
 
