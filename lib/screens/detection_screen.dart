@@ -118,8 +118,22 @@ class _DetectionScreenState extends State<DetectionScreen> {
         _result = null;
         _loading = true;
       });
-      final result = await _classifier.classify(File(photo.path));
-      if (mounted) setState(() => _result = result);
+      final result = await _analysis.analyzeLocalPhoto(
+        File(photo.path),
+        source: source == ImageSource.camera ? 'camera' : 'gallery',
+        token: _appToken,
+      );
+      if (mounted) {
+        setState(() {
+          _result = PlantClassification(
+            label: result.label,
+            confidence: result.confidence,
+          );
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Foto tersimpan: ${result.label}')),
+        );
+      }
     } catch (e, stackTrace) {
       debugPrint('Plant analysis failed: $e');
       debugPrintStack(stackTrace: stackTrace);
@@ -363,7 +377,7 @@ class _Esp32Panel extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'ESP32 Hydroponics',
+                      'ESP32-CAM',
                       style: TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w700,

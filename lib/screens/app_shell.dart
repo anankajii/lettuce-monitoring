@@ -1,11 +1,14 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../data/demo_data.dart';
 import '../models/sensor_reading.dart';
 import '../services/firebase_service.dart';
+import '../services/sensor_alert_service.dart';
 import 'analysis_screen.dart';
 import 'dashboard_screen.dart';
 import 'detection_screen.dart';
+import 'detection_history_screen.dart';
 import 'history_screen.dart';
 import 'monitoring_screen.dart';
 
@@ -19,8 +22,64 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> {
   int _selectedIndex = 0;
   final _firebase = FirebaseService();
+  final _alerts = SensorAlertService();
+  StreamSubscription<SensorReading?>? _sensorSub;
+  bool _isSyncing = false;
+  DateTime? _lastSynced;
 
-  late final List<Widget> _screens = [
+  @override
+  void initState() {
+    super.initState();
+    _alerts.init();
+    _sensorSub = _firebase.watchLatestSensor().listen(
+      (reading) {
+        if (reading != null) {
+          _firebase.recordHistoryIfHourly(reading);
+          _alerts.checkAndNotify(reading);
+        }
+      },
+      onError: (e) => debugPrint('Firebase sensor alert stream error: $e'),
+    );
+  }
+
+  @override
+  void dispose() {
+    _sensorSub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _handleSync() async {
+    if (_isSyncing) return;
+    setState(() => _isSyncing = true);
+    try {
+      await _firebase.syncNow();
+      if (mounted) {
+        setState(() => _lastSynced = DateTime.now());
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Data berhasil disinkronkan')),
+        );
+      }
+    } on TimeoutException {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Perangkat tidak merespons (ESP32 mungkin offline)'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Gagal sinkronisasi: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isSyncing = false);
+    }
+  }
+
+  List<Widget> get _screens => [
       // 0: Beranda
       StreamBuilder<SensorReading?>(
         stream: _firebase.watchLatestSensor(),
@@ -28,11 +87,13 @@ class _AppShellState extends State<AppShell> {
           if (snapshot.hasError) {
             debugPrint('Firebase error: ${snapshot.error}');
           }
-          if (snapshot.hasData && snapshot.data != null) {
-            _firebase.recordHistoryIfHourly(snapshot.data!);
-          }
           final reading = snapshot.data ?? (snapshot.hasData ? null : DemoData.latest);
-          return DashboardScreen(reading: reading);
+          return DashboardScreen(
+            reading: reading,
+            isLoading: _isSyncing,
+            lastSynced: _lastSynced ?? reading?.timestamp,
+            onSync: _handleSync,
+          );
         },
       ),
       // 1: Monitor
@@ -45,7 +106,9 @@ class _AppShellState extends State<AppShell> {
           final reading = snapshot.data ?? (snapshot.hasData ? null : DemoData.latest);
           return MonitoringScreen(
             reading: reading,
-            lastSynced: reading?.timestamp,
+            isLoading: _isSyncing,
+            lastSynced: _lastSynced ?? reading?.timestamp,
+            onRefresh: _handleSync,
           );
         },
       ),
@@ -64,14 +127,14 @@ class _AppShellState extends State<AppShell> {
       ),
       // 4: Deteksi
       StreamBuilder<bool>(
-        stream: _firebase.watchDeviceOnline('esp32_01'),
+        stream: _firebase.watchDeviceOnline('esp32_cam'),
         builder: (context, snapshot) {
           if (snapshot.hasError) {
             debugPrint('Firebase device online error: ${snapshot.error}');
           }
           final online = snapshot.data ?? false;
           return StreamBuilder<DateTime?>(
-            stream: _firebase.watchDeviceLastSeen('esp32_01'),
+            stream: _firebase.watchDeviceLastSeen('esp32_cam'),
             builder: (context, snapshot2) {
               final lastSeen = snapshot2.data;
               return DetectionScreen(
@@ -83,6 +146,8 @@ class _AppShellState extends State<AppShell> {
           );
         },
       ),
+      // 5: Riwayat foto
+      const DetectionHistoryScreen(),
     ];
 
   @override
@@ -118,6 +183,11 @@ class _AppShellState extends State<AppShell> {
             icon: Icon(Icons.document_scanner_outlined),
             selectedIcon: Icon(Icons.document_scanner_rounded),
             label: 'Deteksi',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.photo_library_outlined),
+            selectedIcon: Icon(Icons.photo_library_rounded),
+            label: 'Foto',
           ),
         ],
       ),

@@ -96,6 +96,36 @@ class CloudflareService {
     return file;
   }
 
+  /// Upload foto dari galeri/kamera HP ke R2 lewat endpoint /upload-app.
+  /// Worker harus menyediakan endpoint ini dengan APP_TOKEN.
+  Future<CloudflarePhoto> uploadAppPhoto(File file, {String? token}) async {
+    final authToken = token ?? await getAppToken();
+    if (authToken == null) throw Exception('Cloudflare token not set');
+    final bytes = await file.readAsBytes();
+    if (bytes.isEmpty || bytes.length > 2 * 1024 * 1024) {
+      throw Exception('Ukuran foto harus 1 byte sampai 2 MB');
+    }
+    if (!_looksLikeImage(bytes)) throw Exception('Foto harus berformat JPEG/PNG');
+
+    final res = await http.post(
+      Uri.parse('$_baseUrl/upload-app'),
+      headers: {
+        'Authorization': 'Bearer $authToken',
+        'Content-Type': 'image/jpeg',
+        'Content-Length': '${bytes.length}',
+      },
+      body: bytes,
+    ).timeout(const Duration(seconds: 30));
+    if (res.statusCode != 200 && res.statusCode != 201) {
+      throw Exception('Upload foto gagal: HTTP ${res.statusCode} ${res.body}');
+    }
+    final data = _parseJson(res.body) as Map<String, dynamic>;
+    return CloudflarePhoto.fromMap({
+      'key': data['key'],
+      'uploadedAt': data['uploadedAt'],
+    });
+  }
+
   /// POST /trigger/{deviceId} — trigger ESP32 untuk capture
   Future<void> triggerESP32Photo(String deviceId, {String? token}) async {
     final authToken = token ?? await getAppToken();

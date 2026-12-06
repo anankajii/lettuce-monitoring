@@ -111,11 +111,6 @@ class _HeroBanner extends StatelessWidget {
                       ],
                     ),
                   ),
-                  const CircleAvatar(
-                    backgroundColor: Colors.white24,
-                    child: Icon(Icons.person_outline_rounded,
-                        color: Colors.white),
-                  ),
                 ],
               ),
               const SizedBox(height: 20),

@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'dart:math' as math;
+import 'package:fl_chart/fl_chart.dart';
 
 import '../models/sensor_reading.dart';
 import '../core/config/sensor_thresholds.dart';
@@ -16,6 +18,8 @@ class HistoryScreen extends StatefulWidget {
 class _HistoryScreenState extends State<HistoryScreen>
     with TickerProviderStateMixin {
   late final TabController _tab = TabController(length: 2, vsync: this);
+  late final Stream<bool> _espMesinOnline =
+      FirebaseService().watchDeviceOnline('esp32_sensor/status');
 
   String _selectedDuration = '24 jam';
   DateTime _startDate = DateTime.now().subtract(const Duration(hours: 24));
@@ -104,13 +108,56 @@ class _HistoryScreenState extends State<HistoryScreen>
                       underline: const SizedBox(),
                       dropdownColor: Colors.white,
                       items: _durations
-                          .map(
-                            (d) => DropdownMenuItem(value: d, child: Text(d)),
-                          )
+                          .map((d) => DropdownMenuItem(value: d, child: Text(d)),)
                           .toList(),
                       onChanged: _selectDuration,
                     ),
                   ],
+                ),
+                const SizedBox(height: 8),
+                // ESP32 Mesin status indicator — baca dari devices/esp32_01
+                StreamBuilder<bool>(
+                  stream: _espMesinOnline,
+                  builder: (context, snapshot) {
+                    final isOnline = snapshot.data ?? false;
+                    return Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: isOnline
+                            ? Colors.green.withValues(alpha: 0.2)
+                            : Colors.red.withValues(alpha: 0.2),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: isOnline ? Colors.green : Colors.red,
+                          width: 1,
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            isOnline
+                                ? Icons.wifi_rounded
+                                : Icons.wifi_off_rounded,
+                            size: 12,
+                            color: isOnline ? Colors.green : Colors.red,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            isOnline
+                                ? 'ESP32 Mesin ONLINE'
+                                : 'ESP32 Mesin OFFLINE',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.bold,
+                              color: isOnline ? Colors.green : Colors.red,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
                 ),
                 const SizedBox(height: 16),
                 // Tab bar container
@@ -169,17 +216,64 @@ class _HistoryScreenState extends State<HistoryScreen>
 }
 
 // ── Sensor History View ────────────────────────────────────────────────────────
+// Versi dengan grafik interaktif (pH, TDS, Suhu Air)
 
-class _SensorHistoryView extends StatelessWidget {
+class _SensorHistoryView extends StatefulWidget {
   const _SensorHistoryView({required this.startDate, required this.endDate});
-
   final DateTime startDate;
   final DateTime endDate;
 
   @override
+  State<_SensorHistoryView> createState() => _SensorHistoryViewState();
+}
+
+class _SensorHistoryViewState extends State<_SensorHistoryView> {
+  late final Stream<List<SensorReading>> _historyStream;
+
+  @override
+    void initState() {
+      super.initState();
+      _historyStream = FirebaseService().watchSensorHistory();
+    }
+
+  List<FlSpot> _buildSpots(
+    List<SensorReading> readings,
+    String param,
+  ) {
+    final start = widget.startDate;
+    final end = widget.endDate;
+    final span = math.max(end.difference(start).inHours.toDouble(), 1.0);
+    return readings.map((r) {
+      final value = switch (param) {
+        'pH' => r.ph,
+        'TDS' => r.tds,
+        'Suhu Air' => r.waterTemperature,
+        _ => 0.0,
+      };
+      if (value == null) return null;
+      final hours = r.timestamp.difference(start).inHours.toDouble();
+      return FlSpot(hours, value.toDouble());
+    }).whereType<FlSpot>().toList();
+  }
+
+  double _calcRange(List<SensorReading> readings, String param) {
+    final values = readings.map((r) => switch (param) {
+          'pH' => r.ph,
+          'TDS' => r.tds,
+          'Suhu Air' => r.waterTemperature,
+          _ => 0.0,
+        }).whereType<double>().toList();
+    if (values.isEmpty) return 100;
+    final min = values.reduce((a, b) => a < b ? a : b);
+    final max = values.reduce((a, b) => a > b ? a : b);
+        final pad = (max - min) * 0.2 + 5;
+        return math.max(max + pad, 10);
+  }
+
+  @override
   Widget build(BuildContext context) {
     return StreamBuilder<List<SensorReading>>(
-      stream: FirebaseService().watchSensorHistory(),
+      stream: _historyStream,
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const Center(child: CircularProgressIndicator());
@@ -192,28 +286,193 @@ class _SensorHistoryView extends StatelessWidget {
           );
         }
 
-        final seenHours = <String>{};
-        final filtered = (snapshot.data ?? []).where((reading) {
+        final allReadings = snapshot.data ?? [];
+        final filtered = allReadings.where((reading) {
           final ts = reading.timestamp;
-          if (!ts.isAfter(startDate) || !ts.isBefore(endDate)) return false;
-          final hourKey = '${ts.year}-${ts.month}-${ts.day}-${ts.hour}';
-          return seenHours.add(hourKey);
-        }).toList();
+          return ts.isAfter(widget.startDate) && ts.isBefore(widget.endDate);
+        }).toList()
+          ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
         if (filtered.isEmpty) {
-          return _EmptyState(
-            icon: Icons.sensors_off_rounded,
-            message: 'Belum ada data sensor pada rentang ini',
-            shadowColor: Theme.of(context).colorScheme.primary,
-          );
+          // Show placeholder chart when no data
+          final dummy = List.generate(5, (i) => SensorReading(
+                timestamp: widget.startDate.add(Duration(hours: i * 4)),
+                ph: 5.5 + i * 0.2,
+                tds: 300 + i * 50,
+                waterTemperature: 22 + i * 1.5,
+                airTemperature: 25 + i * 0.5,
+                airHumidity: 60 + i * 2,
+                wifiRssi: -70,
+                source: 'esp32',
+              ));
+          return _buildPlaceholder(dummy);
         }
 
-        return ListView.builder(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          itemCount: filtered.length,
-          itemBuilder: (context, i) => _LogCard(reading: filtered[i]),
-        );
+        return _buildCharts(filtered);
       },
+    );
+  }
+
+  Widget _buildPlaceholder(List<SensorReading> dummy) {
+    // Show simple chart when no real data; reuse existing chart builder.
+    return _buildCharts(dummy);
+  }
+
+  Widget _buildCharts(List<SensorReading> readings) {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Ringkasan data
+          Card(
+            elevation: 2,
+            color: Colors.white,
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceAround,
+                children: [
+                  _SummaryItem(label: 'Total Data', value: '${readings.length} poin'),
+                  _SummaryItem(label: 'Periode', value: '${widget.endDate.difference(widget.startDate).inDays >= 1 ? '${widget.endDate.difference(widget.startDate).inDays} hari' : '${widget.endDate.difference(widget.startDate).inHours} jam'}'),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+
+          // Grafik pH
+          _ChartSection(
+            title: 'pH',
+            color: const Color(0xFF7C3AED),
+            unit: 'pH',
+            spots: _buildSpots(readings, 'pH'),
+            rangeMin: 4.5,
+            rangeMax: _calcRange(readings, 'pH'),
+          ),
+
+          const SizedBox(height: 24),
+
+          // Grafik TDS
+          _ChartSection(
+            title: 'TDS',
+            color: const Color(0xFF0891B2),
+            unit: 'ppm',
+            spots: _buildSpots(readings, 'TDS'),
+            rangeMin: 0,
+            rangeMax: _calcRange(readings, 'TDS'),
+          ),
+
+          const SizedBox(height: 24),
+
+          // Grafik Suhu Air
+          _ChartSection(
+            title: 'Suhu Air',
+            color: const Color(0xFF2878C8),
+            unit: '°C',
+            spots: _buildSpots(readings, 'Suhu Air'),
+            rangeMin: 15,
+            rangeMax: _calcRange(readings, 'Suhu Air'),
+          ),
+
+          const SizedBox(height: 16),
+        ],
+      ),
+    );
+  }
+}
+
+class _SummaryItem extends StatelessWidget {
+  const _SummaryItem({required this.label, required this.value});
+  final String label, value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        Text(value, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+        const SizedBox(height: 4),
+        Text(label, style: const TextStyle(fontSize: 12, color: Color(0xFF6B7280))),
+      ],
+    );
+  }
+}
+
+class _ChartSection extends StatelessWidget {
+  const _ChartSection({
+    required this.title,
+    required this.color,
+    required this.unit,
+    required this.spots,
+    required this.rangeMin,
+    required this.rangeMax,
+  });
+
+  final String title;
+  final Color color;
+  final String unit;
+  final List<FlSpot> spots;
+  final double rangeMin;
+  final double rangeMax;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('$title ($unit)', style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+        const SizedBox(height: 8),
+        SizedBox(
+          height: 150,
+          child: LineChart(
+            LineChartData(
+              minX: 0,
+              maxX: (spots.isNotEmpty ? spots.last.x : 0) + 1,
+              minY: rangeMin,
+              maxY: rangeMax,
+              lineBarsData: [
+                LineChartBarData(
+                  spots: spots,
+                  isCurved: true,
+                  color: color,
+                  barWidth: 4,
+                  dotData: FlDotData(show: false),
+                ),
+              ],
+              titlesData: FlTitlesData(
+                leftTitles: AxisTitles(
+                  sideTitles: SideTitles(
+                    showTitles: true,
+                    reservedSize: 30,
+                    interval: (rangeMax - rangeMin) / 4,
+                    getTitlesWidget: (value, meta) => Text(
+                      value.toStringAsFixed(0),
+                      style: const TextStyle(fontSize: 10, color: Color(0xFF6B7280)),
+                    ),
+                  ),
+                ),
+                bottomTitles: AxisTitles(
+                  sideTitles: SideTitles(
+                    showTitles: true,
+                    interval: spots.isNotEmpty ? math.max(spots.last.x / 4, 1.0) : 1.0,
+                    getTitlesWidget: (value, meta) => Transform.rotate(
+                      angle: -math.pi / 4,
+                      child: Text(
+                        '${value.toInt()}h',
+                        style: const TextStyle(fontSize: 8, color: Color(0xFF9CA3AF)),
+                      ),
+                    ),
+                  ),
+                ),
+                rightTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                topTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+              ),
+              gridData: FlGridData(show: true, drawVerticalLine: false),
+              borderData: FlBorderData(show: false),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

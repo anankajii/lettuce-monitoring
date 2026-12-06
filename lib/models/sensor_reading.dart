@@ -24,14 +24,14 @@ class SensorReading {
       ph: _toDouble(map['ph']),
       tds: _toDouble(map['tds']),
       waterTemperature: _toDouble(
-        map['waterTemperature'] ?? map['water_temperature'],
+        map['waterTemperature'] ?? map['water_temperature'] ?? map['suhu'],
       ),
       airTemperature: _toDouble(
         map['airTemperature'] ?? map['temperature'],
       ),
       airHumidity: _toDouble(map['airHumidity'] ?? map['humidity']),
       wifiRssi: _toInt(map['wifiRssi']),
-      timestamp: _toDateTime(map['timestamp']),
+      timestamp: _toDateTime(map['timestamp'] ?? map['ts']),
       source: map['source']?.toString() ?? 'esp32',
     );
   }

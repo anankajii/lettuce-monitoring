@@ -13,15 +13,31 @@ class PlantClassification {
   final double confidence;
 }
 
-/// YOLOv8 detector exported to ONNX with embedded NMS.
-/// Output rows are [x1, y1, x2, y2, confidence, classId].
+class _Box {
+  const _Box(this.x, this.y, this.w, this.h, this.conf, this.cls);
+
+  final double x;
+  final double y;
+  final double w;
+  final double h;
+  final double conf;
+  final int cls;
+
+  double get area => w * h;
+}
+
+/// YOLOv8 detector exported to ONNX (`[1, 6, 8400]` raw anchors).
+/// Uses EXIF orientation normalization, NMS, sqrt-area weighted voting,
+/// and HSV plant-color verification to maximize accuracy without retraining.
 class PlantClassifier {
   // v5 classes: 0=healthy, 1=unhealthy.
   static const _labelMap = {0: 'healthy', 1: 'unhealthy'};
   static const _asset = 'assets/models/lettuce_yolov8_v5.onnx';
-  // Reversible: restore 0.35 to use old behavior.
   static const _confidenceThreshold = 0.35;
   static const _unknownThreshold = 0.40;
+  static const _nmsIouThreshold = 0.45;
+  static const _minBoxDim = 24.0; // >= ~3.75% of 640px
+  static const _minLeafPixelRatio = 0.06;
   static const _size = 640;
 
   OrtSession? _session;
@@ -37,8 +53,10 @@ class PlantClassifier {
 
   Future<PlantClassification> classify(File file) async {
     await load();
-    final decoded = img.decodeImage(await file.readAsBytes());
-    if (decoded == null) throw const FormatException('Gambar tidak valid');
+    final decodedRaw = img.decodeImage(await file.readAsBytes());
+    if (decodedRaw == null) throw const FormatException('Gambar tidak valid');
+    // Normalize EXIF orientation from phone cameras before resizing.
+    final decoded = img.bakeOrientation(decodedRaw);
 
     final scale = math.min(_size / decoded.width, _size / decoded.height);
     final resizedWidth = (decoded.width * scale).round();
@@ -73,60 +91,188 @@ class PlantClassifier {
       _size,
     ]);
     final runOptions = OrtRunOptions();
+    List<OrtValue?>? outputs;
     try {
-      final outputs = await _session!.runAsync(runOptions, {
+      outputs = await _session!.runAsync(runOptions, {
         _session!.inputNames.first: inputValue,
       });
-      if (outputs == null || outputs.isEmpty)
+      if (outputs == null || outputs.isEmpty) {
         throw StateError('Output model kosong');
+      }
       final output = outputs.first;
       if (output == null) throw StateError('Output model kosong');
       final values = output.value as List;
       final rows = _flatten(values).map((e) => (e as num).toDouble()).toList();
 
-      // YOLOv8 raw output shape: [1, 6, 8400] = x,y,w,h,class0,class1.
+      // YOLOv8 raw output shape: [1, 6, 8400] = x, y, w, h, class0, class1.
       const candidates = 8400;
-      var bestClass = 0;
-      var bestConfidence = 0.0;
+      final rawBoxes = <_Box>[];
       for (var i = 0; i < candidates; i++) {
-        var classId = 0;
-        var confidence = rows[4 * candidates + i];
-        for (var c = 1; c < _labelMap.length; c++) {
-          final score = rows[(4 + c) * candidates + i];
-          if (score > confidence) {
-            confidence = score;
-            classId = c;
-          }
-        }
-        if (confidence >= _confidenceThreshold && confidence > bestConfidence) {
-          bestConfidence = confidence;
-          bestClass = classId;
-        }
+        final s0 = rows[4 * candidates + i];
+        final s1 = rows[5 * candidates + i];
+        final cls = s0 >= s1 ? 0 : 1;
+        final conf = s0 >= s1 ? s0 : s1;
+        if (conf < _confidenceThreshold) continue;
+        final w = rows[2 * candidates + i];
+        final h = rows[3 * candidates + i];
+        if (w < _minBoxDim || h < _minBoxDim) continue;
+        final x = rows[i];
+        final y = rows[candidates + i];
+        rawBoxes.add(_Box(x, y, w, h, conf, cls));
       }
-      if (bestConfidence == 0) {
+
+      final kept = _nms(rawBoxes, _nmsIouThreshold);
+      if (kept.isEmpty) {
         return const PlantClassification(
           label: 'Tidak terdeteksi',
           confidence: 0,
         );
       }
+
+      // Weighted voting across all NMS-surviving boxes using conf * sqrt(area).
+      var weight0 = 0.0;
+      var weight1 = 0.0;
+      var maxConf0 = 0.0;
+      var maxConf1 = 0.0;
+      _Box? topBox0;
+      _Box? topBox1;
+      for (final b in kept) {
+        final weight = b.conf * math.sqrt(b.area);
+        if (b.cls == 0) {
+          weight0 += weight;
+          if (b.conf > maxConf0) {
+            maxConf0 = b.conf;
+            topBox0 = b;
+          }
+        } else {
+          weight1 += weight;
+          if (b.conf > maxConf1) {
+            maxConf1 = b.conf;
+            topBox1 = b;
+          }
+        }
+      }
+
+      final bestClass = weight0 >= weight1 ? 0 : 1;
+      final bestConfidence = bestClass == 0 ? maxConf0 : maxConf1;
+      final primaryBox = bestClass == 0 ? topBox0! : topBox1!;
+
+      if (bestConfidence < _unknownThreshold) {
+        return PlantClassification(
+          label: 'Objek tidak dikenali',
+          confidence: bestConfidence,
+        );
+      }
+
+      if (!_hasLeafColor(canvas, primaryBox)) {
+        return PlantClassification(
+          label: 'Objek tidak dikenali',
+          confidence: bestConfidence,
+        );
+      }
+
       return PlantClassification(
-        label: bestConfidence < _unknownThreshold
-            ? 'Objek tidak dikenali'
-            : _labelMap[bestClass]!,
+        label: _labelMap[bestClass]!,
         confidence: bestConfidence,
       );
     } finally {
       inputValue.release();
       runOptions.release();
-      for (final output in _session == null ? <OrtValue?>[] : []) {
-        output?.release();
+      if (outputs != null) {
+        for (final o in outputs) {
+          o?.release();
+        }
       }
     }
   }
 
+  List<_Box> _nms(List<_Box> boxes, double iouThreshold) {
+    if (boxes.isEmpty) return const [];
+    final sorted = List<_Box>.from(boxes)
+      ..sort((a, b) => b.conf.compareTo(a.conf));
+    final kept = <_Box>[];
+    for (final b in sorted) {
+      var drop = false;
+      for (final k in kept) {
+        if (_iou(b, k) > iouThreshold) {
+          drop = true;
+          break;
+        }
+      }
+      if (!drop) kept.add(b);
+    }
+    return kept;
+  }
+
+  double _iou(_Box a, _Box b) {
+    final ax1 = a.x - a.w / 2;
+    final ay1 = a.y - a.h / 2;
+    final ax2 = a.x + a.w / 2;
+    final ay2 = a.y + a.h / 2;
+    final bx1 = b.x - b.w / 2;
+    final by1 = b.y - b.h / 2;
+    final bx2 = b.x + b.w / 2;
+    final by2 = b.y + b.h / 2;
+
+    final ix1 = math.max(ax1, bx1);
+    final iy1 = math.max(ay1, by1);
+    final ix2 = math.min(ax2, bx2);
+    final iy2 = math.min(ay2, by2);
+    final iw = math.max(0.0, ix2 - ix1);
+    final ih = math.max(0.0, iy2 - iy1);
+    final inter = iw * ih;
+    if (inter <= 0) return 0.0;
+    final union = a.area + b.area - inter;
+    return union > 0 ? inter / union : 0.0;
+  }
+
+  bool _hasLeafColor(img.Image canvas, _Box box) {
+    final x1 = math.max(0, (box.x - box.w / 2).round());
+    final y1 = math.max(0, (box.y - box.h / 2).round());
+    final x2 = math.min(_size - 1, (box.x + box.w / 2).round());
+    final y2 = math.min(_size - 1, (box.y + box.h / 2).round());
+    if (x2 <= x1 || y2 <= y1) return false;
+
+    final stepX = math.max(1, (x2 - x1) ~/ 24);
+    final stepY = math.max(1, (y2 - y1) ~/ 24);
+    var total = 0;
+    var plantPixels = 0;
+
+    for (var y = y1; y <= y2; y += stepY) {
+      for (var x = x1; x <= x2; x += stepX) {
+        total++;
+        final p = canvas.getPixel(x, y);
+        final r = p.r / 255.0;
+        final g = p.g / 255.0;
+        final b = p.b / 255.0;
+        final maxC = math.max(r, math.max(g, b));
+        final minC = math.min(r, math.min(g, b));
+        final d = maxC - minC;
+        if (maxC < 0.08 || d < 0.06) continue;
+        final sat = d / maxC;
+        if (sat < 0.14) continue;
+        double hue;
+        if (maxC == r) {
+          hue = 60.0 * (((g - b) / d) % 6);
+        } else if (maxC == g) {
+          hue = 60.0 * (((b - r) / d) + 2);
+        } else {
+          hue = 60.0 * (((r - g) / d) + 4);
+        }
+        if (hue < 0) hue += 360.0;
+        if (hue >= 24.0 && hue <= 165.0) {
+          plantPixels++;
+        }
+      }
+    }
+    return total > 0 && (plantPixels / total) >= _minLeafPixelRatio;
+  }
+
   Iterable<dynamic> _flatten(dynamic value) sync* {
     if (value is List) {
-      for (final item in value) yield* _flatten(item);
+      for (final item in value) {
+        yield* _flatten(item);
+      }
     } else {
       yield value;
     }
