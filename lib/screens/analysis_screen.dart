@@ -373,4 +373,4 @@ class _ExpandableParamState extends State<_ExpandableParam> {
   }
 }
 
-// (Removed _PlantConditionCard — detection is separate from rule-based analysis)
+// (Removed _PlantConditionCard — detection is separate from rule-based analysiss)
