@@ -4,6 +4,7 @@ import '../models/plant_detection.dart';
 import '../services/cloudflare_service.dart';
 import '../services/firebase_service.dart';
 import '../services/plant_classifier.dart';
+import '../services/local_detection_store.dart';
 
 class PhotoAnalysisService {
   static final PhotoAnalysisService _instance = PhotoAnalysisService._();
@@ -14,6 +15,7 @@ class PhotoAnalysisService {
   final _cf = CloudflareService();
   final _fb = FirebaseService();
   final _classifier = PlantClassifier();
+  final _local = LocalDetectionStore();
 
   /// Download foto dari Cloudflare → classify → simpan ke Firebase
   Future<PlantDetection> analyzeFromCloudflare(String photoKey, {String? token}) async {
@@ -31,11 +33,12 @@ class PhotoAnalysisService {
       final classification = await _classifier.classify(file);
 
       // 4. Simpan metadata ke Firebase
-      final detection = PlantDetection(
+      // Simpan salinan permanen agar preview dan Riwayat memakai file lokal.
+      final detection = await _local.save(
+        image: file,
         label: classification.label,
         confidence: classification.confidence,
-        createdAt: DateTime.now(),
-        imagePath: file.path,
+        source: 'esp32',
       );
       await _saveDetectionToFirebase(detection, photoKey);
 
@@ -51,16 +54,14 @@ class PhotoAnalysisService {
     required String source,
     String? token,
   }) async {
-    final uploaded = await _cf.uploadAppPhoto(file, token: token);
+    // Foto HP disimpan lokal. Tidak upload ke Cloudflare dan tidak tulis RTDB.
     final classification = await _classifier.classify(file);
-    final detection = PlantDetection(
+    return _local.save(
+      image: file,
       label: classification.label,
       confidence: classification.confidence,
-      createdAt: DateTime.now(),
-      imagePath: uploaded.key,
+      source: source,
     );
-    await _fb.saveDetection(detection, imageKey: uploaded.key, source: source);
-    return detection;
   }
 
   /// Get latest foto & auto-analyze
@@ -69,8 +70,9 @@ class PhotoAnalysisService {
       final photos = await _cf.listPhotos(token: token);
       if (photos.isEmpty) return null;
 
-      // ponytail: ambil foto terbaru (assume sorted by uploadedAt desc)
-      final latest = photos.last;
+      final latest = photos.reduce(
+        (a, b) => a.uploadedAt.isAfter(b.uploadedAt) ? a : b,
+      );
       return await analyzeFromCloudflare(latest.key, token: token);
     } catch (e) {
       rethrow;

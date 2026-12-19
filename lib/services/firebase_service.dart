@@ -61,6 +61,7 @@ class FirebaseService {
             confidence: (val['confidence'] ?? 0).toDouble(),
             createdAt: DateTime.parse(val['createdAt'] ?? DateTime.now().toIso8601String()),
             imagePath: val['imageKey'] as String?,
+            source: val['source'] as String? ?? 'esp32',
           );
         }).toList()
           ..sort((a, b) => b.createdAt.compareTo(a.createdAt));

@@ -1,11 +1,15 @@
 import 'package:flutter/material.dart';
 import 'dart:math' as math;
+import 'dart:io';
 import 'package:fl_chart/fl_chart.dart';
 
 import '../models/sensor_reading.dart';
 import '../core/config/sensor_thresholds.dart';
 import '../core/domain/sensor_evaluator.dart';
 import '../services/firebase_service.dart';
+import '../services/cloudflare_service.dart';
+import '../services/local_detection_store.dart';
+import '../models/plant_detection.dart';
 
 /// Layar Riwayat — tab Sensor (timeline) + tab Tanaman (log deteksi).
 class HistoryScreen extends StatefulWidget {
@@ -237,24 +241,28 @@ class _SensorHistoryViewState extends State<_SensorHistoryView> {
     }
 
   List<FlSpot> _buildSpots(
-    List<SensorReading> readings,
-    String param,
-  ) {
-    final start = widget.startDate;
-    final end = widget.endDate;
-    final span = math.max(end.difference(start).inHours.toDouble(), 1.0);
-    return readings.map((r) {
-      final value = switch (param) {
-        'pH' => r.ph,
-        'TDS' => r.tds,
-        'Suhu Air' => r.waterTemperature,
-        _ => 0.0,
-      };
-      if (value == null) return null;
-      final hours = r.timestamp.difference(start).inHours.toDouble();
-      return FlSpot(hours, value.toDouble());
-    }).whereType<FlSpot>().toList();
-  }
+      List<SensorReading> readings,
+      String param,
+    ) {
+      // Urutkan berdasarkan timestamp terlebih dahulu biar grafik mengalir
+      final sorted = List<SensorReading>.from(readings)
+        ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+
+      final start = widget.startDate;
+      final end = widget.endDate;
+      final span = math.max(end.difference(start).inHours.toDouble(), 1.0);
+      return sorted.map((r) {
+        final value = switch (param) {
+          'pH' => r.ph,
+          'TDS' => r.tds,
+          'Suhu Air' => r.waterTemperature,
+          _ => 0.0,
+        };
+        if (value == null) return null;
+        final hours = r.timestamp.difference(start).inHours.toDouble();
+        return FlSpot(hours, value.toDouble());
+      }).whereType<FlSpot>().toList();
+    }
 
   double _calcRange(List<SensorReading> readings, String param) {
     final values = readings.map((r) => switch (param) {
@@ -263,11 +271,32 @@ class _SensorHistoryViewState extends State<_SensorHistoryView> {
           'Suhu Air' => r.waterTemperature,
           _ => 0.0,
         }).whereType<double>().toList();
-    if (values.isEmpty) return 100;
+    if (values.isEmpty) return param == 'pH' ? 14 : 100;
     final min = values.reduce((a, b) => a < b ? a : b);
     final max = values.reduce((a, b) => a > b ? a : b);
-        final pad = (max - min) * 0.2 + 5;
-        return math.max(max + pad, 10);
+    // Batasi minimal selisih range agar grafik tidak pecah/flat
+    final diff = max - min;
+    if (diff < 1.0) {
+      return max + 2.0;
+    }
+    return max + (diff * 0.2);
+  }
+
+  double _calcMinRange(List<SensorReading> readings, String param) {
+    final values = readings.map((r) => switch (param) {
+          'pH' => r.ph,
+          'TDS' => r.tds,
+          'Suhu Air' => r.waterTemperature,
+          _ => 0.0,
+        }).whereType<double>().toList();
+    if (values.isEmpty) return param == 'pH' ? 0 : 0;
+    final min = values.reduce((a, b) => a < b ? a : b);
+    final max = values.reduce((a, b) => a > b ? a : b);
+    final diff = max - min;
+    if (diff < 1.0) {
+      return (min - 2.0).clamp(0, double.infinity);
+    }
+    return (min - (diff * 0.2)).clamp(0, double.infinity);
   }
 
   @override
@@ -347,7 +376,7 @@ class _SensorHistoryViewState extends State<_SensorHistoryView> {
             color: const Color(0xFF7C3AED),
             unit: 'pH',
             spots: _buildSpots(readings, 'pH'),
-            rangeMin: 4.5,
+            rangeMin: _calcMinRange(readings, 'pH'),
             rangeMax: _calcRange(readings, 'pH'),
           ),
 
@@ -359,7 +388,7 @@ class _SensorHistoryViewState extends State<_SensorHistoryView> {
             color: const Color(0xFF0891B2),
             unit: 'ppm',
             spots: _buildSpots(readings, 'TDS'),
-            rangeMin: 0,
+            rangeMin: _calcMinRange(readings, 'TDS'),
             rangeMax: _calcRange(readings, 'TDS'),
           ),
 
@@ -371,7 +400,7 @@ class _SensorHistoryViewState extends State<_SensorHistoryView> {
             color: const Color(0xFF2878C8),
             unit: '°C',
             spots: _buildSpots(readings, 'Suhu Air'),
-            rangeMin: 15,
+            rangeMin: _calcMinRange(readings, 'Suhu Air'),
             rangeMax: _calcRange(readings, 'Suhu Air'),
           ),
 
@@ -431,13 +460,19 @@ class _ChartSection extends StatelessWidget {
               minY: rangeMin,
               maxY: rangeMax,
               lineBarsData: [
-                LineChartBarData(
-                  spots: spots,
-                  isCurved: true,
-                  color: color,
-                  barWidth: 4,
-                  dotData: FlDotData(show: false),
-                ),
+                  LineChartBarData(
+                    spots: spots,
+                    isCurved: true,
+                    curveSmoothness: 0.35,
+                    color: color,
+                    barWidth: 3,
+                    isStrokeCapRound: true,
+                    dotData: const FlDotData(show: false),
+                    belowBarData: BarAreaData(
+                      show: true,
+                      color: color.withOpacity(0.15),
+                    ),
+                  ),
               ],
               titlesData: FlTitlesData(
                 leftTitles: AxisTitles(
@@ -625,72 +660,64 @@ class _PlantHistoryView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final logs = [
-      _PlantLog(
-        timestamp: DateTime.now().subtract(const Duration(hours: 2)),
-        status: 'unhealthy',
-        confidence: 82.5,
-        path: 'detection_001.jpg',
-      ),
-      _PlantLog(
-        timestamp: DateTime.now().subtract(const Duration(hours: 5)),
-        status: 'healthy',
-        confidence: 91.2,
-        path: 'detection_002.jpg',
-      ),
-      _PlantLog(
-        timestamp: DateTime.now().subtract(const Duration(days: 1)),
-        status: 'unhealthy',
-        confidence: 76.8,
-        path: 'detection_003.jpg',
-      ),
-    ];
-
-    final filtered = logs
-        .where(
-          (l) =>
-              l.timestamp.isAfter(startDate) && l.timestamp.isBefore(endDate),
-        )
-        .toList();
-
-    if (filtered.isEmpty) {
-      return _EmptyState(
-        icon: Icons.leak_remove_rounded,
-        message: 'Belum ada deteksi tanaman pada rentang ini',
-        shadowColor: Theme.of(context).colorScheme.primary,
-      );
-    }
-
-    return ListView.builder(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      itemCount: filtered.length,
-      itemBuilder: (context, i) => _PlantLogCard(log: filtered[i]),
+    return StreamBuilder<List<PlantDetection>>(
+      stream: LocalDetectionStore().watch(),
+      builder: (context, localSnapshot) {
+        return StreamBuilder<List<PlantDetection>>(
+          stream: FirebaseService().watchDetections(),
+          builder: (context, cloudSnapshot) {
+            if (localSnapshot.hasError && cloudSnapshot.hasError) {
+              return const _EmptyState(
+                icon: Icons.error_outline,
+                message: 'Gagal memuat riwayat deteksi',
+                shadowColor: Colors.red,
+              );
+            }
+            if (!localSnapshot.hasData && !cloudSnapshot.hasData) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            final localItems = localSnapshot.data ?? const <PlantDetection>[];
+            final cloudItems = (cloudSnapshot.data ?? const <PlantDetection>[])
+                .where((d) => d.source == 'esp32')
+                .where(
+                  (cloud) => !localItems.any(
+                    (local) =>
+                        local.source == 'esp32' &&
+                        cloud.createdAt.difference(local.createdAt).abs().inSeconds < 5,
+                  ),
+                );
+            final all = [...localItems, ...cloudItems]
+                .where((d) => !d.createdAt.isBefore(startDate))
+                .toList()
+              ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+            if (all.isEmpty) {
+              return const _EmptyState(
+                icon: Icons.leak_remove_rounded,
+                message: 'Belum ada deteksi tanaman pada rentang ini',
+                shadowColor: Colors.green,
+              );
+            }
+            return ListView.builder(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              itemCount: all.length,
+              itemBuilder: (context, i) => _PlantLogCard(detection: all[i]),
+            );
+          },
+        );
+      },
     );
   }
 }
 
-class _PlantLog {
-  final DateTime timestamp;
-  final String status;
-  final double confidence;
-  final String path;
-  _PlantLog({
-    required this.timestamp,
-    required this.status,
-    required this.confidence,
-    required this.path,
-  });
-}
-
 class _PlantLogCard extends StatelessWidget {
-  const _PlantLogCard({required this.log});
+  const _PlantLogCard({required this.detection});
 
-  final _PlantLog log;
+  final PlantDetection detection;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final isHealthy = log.status == 'healthy';
+    final isHealthy = detection.label.toLowerCase() == 'healthy';
     final statusColor = isHealthy
         ? const Color(0xFF16845B)
         : const Color(0xFFDC2626);
@@ -715,7 +742,7 @@ class _PlantLogCard extends StatelessWidget {
           Row(
             children: [
               Text(
-                _fmtDate(log.timestamp),
+                _fmtDate(detection.createdAt),
                 style: const TextStyle(
                   fontSize: 14,
                   fontWeight: FontWeight.w700,
@@ -724,56 +751,24 @@ class _PlantLogCard extends StatelessWidget {
               ),
               const Spacer(),
               Text(
-                _fmtTime(log.timestamp),
+                _fmtTime(detection.createdAt),
                 style: const TextStyle(fontSize: 12, color: Color(0xFF6B7280)),
               ),
             ],
           ),
           const SizedBox(height: 12),
-          Container(
-            height: 160,
-            decoration: BoxDecoration(
-              color: Colors.grey[200],
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    isHealthy
-                        ? Icons.leak_add_rounded
-                        : Icons.leak_remove_rounded,
-                    size: 48,
-                    color: statusColor,
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    isHealthy ? 'Sehat' : 'Tidak Sehat',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                      color: statusColor,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '${log.confidence.toStringAsFixed(1)}% confidence',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: Color(0xFF6B7280),
-                    ),
-                  ),
-                ],
-              ),
-            ),
+          _PlantPhoto(imageKey: detection.imagePath, fallbackColor: statusColor),
+          const SizedBox(height: 8),
+          Text(
+            '${(detection.confidence * 100).toStringAsFixed(1)}% confidence · ${isHealthy ? 'Sehat' : 'Tidak Sehat'}',
+            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: statusColor),
           ),
           const SizedBox(height: 12),
           Row(
             children: [
               Expanded(
                 child: OutlinedButton.icon(
-                  onPressed: () => _showDetail(context, log),
+                  onPressed: () => _showDetail(context, detection),
                   icon: const Icon(Icons.info_outline_rounded, size: 16),
                   label: const Text('Detail'),
                 ),
@@ -809,7 +804,7 @@ class _PlantLogCard extends StatelessWidget {
     return '${d.day} ${months[d.month - 1]} ${d.year}';
   }
 
-  void _showDetail(BuildContext ctx, _PlantLog l) {
+  void _showDetail(BuildContext ctx, PlantDetection d) {
     showDialog(
       context: ctx,
       builder: (ctx) => AlertDialog(
@@ -817,11 +812,11 @@ class _PlantLogCard extends StatelessWidget {
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text('Status: ${l.status == 'healthy' ? "Sehat" : "Tidak Sehat"}'),
+            Text('Status: ${d.label}'),
             const SizedBox(height: 8),
-            Text('Confidence: ${l.confidence.toStringAsFixed(1)}%'),
+            Text('Confidence: ${(d.confidence * 100).toStringAsFixed(1)}%'),
             const SizedBox(height: 8),
-            Text('Waktu: ${_fmtTime(l.timestamp)} ${_fmtDate(l.timestamp)}'),
+            Text('Waktu: ${_fmtTime(d.createdAt)} ${_fmtDate(d.createdAt)}'),
           ],
         ),
         actions: [
@@ -831,6 +826,58 @@ class _PlantLogCard extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _PlantPhoto extends StatelessWidget {
+  const _PlantPhoto({required this.imageKey, required this.fallbackColor});
+
+  final String? imageKey;
+  final Color fallbackColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final key = imageKey;
+    if (key == null || key.isEmpty) return _fallback();
+    if (key.startsWith('/') || RegExp(r'^[A-Za-z]:[\\\\/]').hasMatch(key)) {
+      return _localImage(File(key));
+    }
+    return FutureBuilder<File>(
+      future: CloudflareService().downloadPhoto(key),
+      builder: (context, snapshot) {
+        if (snapshot.hasData) return _localImage(snapshot.data!);
+        if (snapshot.hasError) return _fallback();
+        return const SizedBox(
+          height: 160,
+          child: Center(child: CircularProgressIndicator()),
+        );
+      },
+    );
+  }
+
+  Widget _localImage(File file) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(12),
+      child: Image.file(
+        file,
+        height: 160,
+        width: double.infinity,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => _fallback(),
+      ),
+    );
+  }
+
+  Widget _fallback() {
+    return Container(
+      height: 160,
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: fallbackColor.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Icon(Icons.broken_image_outlined, size: 48, color: fallbackColor),
     );
   }
 }

@@ -8,7 +8,7 @@ import '../services/sensor_alert_service.dart';
 import 'analysis_screen.dart';
 import 'dashboard_screen.dart';
 import 'detection_screen.dart';
-import 'detection_history_screen.dart';
+
 import 'history_screen.dart';
 import 'monitoring_screen.dart';
 
@@ -146,8 +146,6 @@ class _AppShellState extends State<AppShell> {
           );
         },
       ),
-      // 5: Riwayat foto
-      const DetectionHistoryScreen(),
     ];
 
   @override
@@ -184,11 +182,7 @@ class _AppShellState extends State<AppShell> {
             selectedIcon: Icon(Icons.document_scanner_rounded),
             label: 'Deteksi',
           ),
-          NavigationDestination(
-            icon: Icon(Icons.photo_library_outlined),
-            selectedIcon: Icon(Icons.photo_library_rounded),
-            label: 'Foto',
-          ),
+
         ],
       ),
     );

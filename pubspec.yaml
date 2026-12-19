@@ -19,6 +19,7 @@ dependencies:
   firebase_database: ^11.3.10
   flutter_secure_storage: ^9.2.2
   http: ^1.1.0
+  path_provider: ^2.1.5
   fl_chart: ^0.67.0
 
 dev_dependencies:

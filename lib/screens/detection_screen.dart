@@ -56,6 +56,8 @@ class _DetectionScreenState extends State<DetectionScreen> {
       _cfError = null;
     });
     try {
+      // Simpan token agar History bisa download ulang gambar ESP32 dari Cloudflare.
+      await _cf.setAppToken(_appToken);
       // 1. Trigger ESP32 untuk capture (gunakan hardcoded token)
       print('[DEBUG] Trigger token: $_appToken');
       await _cf.triggerESP32Photo('esp32_main', token: _appToken);
